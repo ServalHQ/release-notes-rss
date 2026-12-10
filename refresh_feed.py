@@ -1,9 +1,11 @@
 """Refresh the public RSS archive from published Serval release notes."""
 
 import argparse
+import json
 from datetime import datetime, time, timezone
 from email.utils import format_datetime
 from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
@@ -11,6 +13,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 SITE = "https://docs.serval.com"
+ARCHIVE_THROUGH = "2026-12-04"
 FEED = "https://servalhq.github.io/release-notes-rss/release-notes.xml"
 RELEASE_PATH = re.compile(r"/sections/release-notes/[A-Z][a-z]{2}-\d{1,2}-\d{4}")
 GUID_PREFIX = "urn:serval:release-note:"
@@ -36,7 +39,10 @@ def fetch(url, content_type):
     with urlopen(request, timeout=30) as response:
         if response.geturl() != url or content_type not in response.headers.get_content_type():
             raise ValueError(f"Unexpected response from {url}")
-        return response.read(10_000_001)
+        data = response.read(10_000_001)
+        if len(data) > 10_000_000:
+            raise ValueError(f"Response too large from {url}")
+        return data
 
 
 def plain(text):
@@ -88,7 +94,21 @@ def highlight_area(title, area_hint):
     return "Platform"
 
 
-def read_week(path, markdown):
+class ReleaseAreas(HTMLParser):
+    areas = None
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "meta" and attributes.get("name") == "serval-release-areas":
+            areas = json.loads(attributes["content"])
+            if not isinstance(areas, dict) or not all(
+                isinstance(value, str) and value.strip() for value in areas.values()
+            ):
+                raise ValueError("Invalid published release area assignments.")
+            self.areas = areas
+
+
+def read_week(path, markdown, published_areas=None):
     date = release_date(path)
     heading = re.search(r"^# (.+)$", markdown, re.M)
     if not heading or datetime.strptime(heading[1], "%B %d, %Y").date() != date:
@@ -112,6 +132,8 @@ def read_week(path, markdown):
         if not key or not summary:
             return
         guid = f"{GUID_PREFIX}{date}-{key}"
+        if published_areas is not None:
+            category = published_areas.get(guid.removeprefix(GUID_PREFIX), category)
         item = ET.Element("item")
         link = SITE + path + (f"#{quote(anchor)}" if anchor else "")
         for field, value in (
@@ -176,32 +198,50 @@ def serialize(root):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
 
 
+def refresh(current, paths, load_markdown, areas, archive_through=ARCHIVE_THROUGH):
+    root, channel, existing = archive(current)
+    newest = max(guid[len(GUID_PREFIX):][:10] for guid in existing)
+    if not paths or release_date(paths[0]).isoformat() < newest:
+        raise ValueError("The published sitemap is older than the current feed.")
+    added = {}
+    updated = 0
+    for path in paths:
+        if release_date(path).isoformat() <= archive_through:
+            break
+        for guid, item in read_week(path, load_markdown(path), areas).items():
+            if guid not in existing:
+                added[guid] = item
+            elif areas is not None and guid.removeprefix(GUID_PREFIX) in areas:
+                current_category = existing[guid].find("category")
+                category = item.findtext("category")
+                if current_category.text != category:
+                    current_category.text = category
+                    updated += 1
+    if added:
+        all_items = {**existing, **added}
+        for item in existing.values():
+            channel.remove(item)
+        for guid in sorted(all_items, key=lambda guid: guid[len(GUID_PREFIX):][:10], reverse=True):
+            channel.append(all_items[guid])
+    return (serialize(root) if added or updated else current), len(added), updated, len(existing) + len(added)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     current = fetch(FEED, "xml")
-    root, channel, existing = archive(current)
-    newest = max(guid[len(GUID_PREFIX):][:10] for guid in existing)
     paths = published_paths()
-    if release_date(paths[0]).isoformat() < newest:
-        raise ValueError("The published sitemap is older than the current feed.")
-    added = {}
-    for path in paths:
-        if release_date(path).isoformat() <= newest:
-            break
-        markdown = fetch(SITE + path + ".md", "markdown").decode("utf-8")
-        added.update(read_week(path, markdown))
-    payload = current
-    if added:
-        first_item = list(channel).index(next(iter(existing.values())))
-        for index, item in enumerate(added.values(), first_item):
-            channel.insert(index, item)
-        payload = serialize(root)
+    areas = ReleaseAreas()
+    if release_date(paths[0]).isoformat() > ARCHIVE_THROUGH:
+        areas.feed(fetch(SITE + "/sections/release-notes", "html").decode("utf-8"))
+    payload, added, updated, count = refresh(
+        current, paths, lambda path: fetch(SITE + path + ".md", "markdown").decode("utf-8"), areas.areas
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(payload)
-    print(f"{len(added)} new items, {len(existing) + len(added)} total")
-    print(f"changed={str(bool(added)).lower()}")
+    print(f"{added} new items, {updated} updated categories, {count} total")
+    print(f"changed={str(payload != current).lower()}")
 
 
 if __name__ == "__main__":

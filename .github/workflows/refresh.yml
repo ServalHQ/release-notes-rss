@@ -4,11 +4,12 @@ on:
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
+  pull_request:
 
 permissions: {}
 
 concurrency:
-  group: release-notes-pages
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'release-notes-pages' }}
   cancel-in-progress: false
 
 jobs:
@@ -24,6 +25,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Replay the November 20 release
+        if: github.event_name == 'pull_request'
+        run: python3 test_refresh_feed.py
+
       - name: Read published release notes
         id: feed
         env:
@@ -31,7 +36,7 @@ jobs:
         run: |
           python3 refresh_feed.py --output _site/release-notes.xml > "$RUNNER_TEMP/rss-result"
           cat "$RUNNER_TEMP/rss-result"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] || rg -qx 'changed=true' "$RUNNER_TEMP/rss-result"; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] || { [[ "$EVENT_NAME" == "schedule" ]] && rg -qx 'changed=true' "$RUNNER_TEMP/rss-result"; }; then
             echo 'deploy=true' >> "$GITHUB_OUTPUT"
           fi
 
@@ -41,7 +46,7 @@ jobs:
           path: _site
 
   publish:
-    if: needs.build.outputs.deploy == 'true' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && needs.build.outputs.deploy == 'true' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
